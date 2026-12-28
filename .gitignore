@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+*.db
+*.db-journal
+*.sqlite3
+savings_365.json
+.venv/
+venv/
+.env
