@@ -11,7 +11,8 @@ from flask import Flask, Response, jsonify, redirect, render_template_string, re
 
 app = Flask(__name__)
 TARGET_DAYS = 365
-TARGET_TOTAL = TARGET_DAYS * (TARGET_DAYS + 1) // 2
+TARGET_TOTAL = TARGET_DAYS * (TARGET_DAYS + 1) // 2  # 66,795
+MAX_DEPOSIT = TARGET_TOTAL  # Raise if you want over-funding beyond 66,795
 DEFAULT_START_DATE = "2027-01-01"
 UPI_REGEX = re.compile(r"^[a-zA-Z0-9._-]{2,64}@[a-zA-Z0-9.-]{2,32}$")
 DB_PATH = os.environ.get("SAVINGS_DB_PATH", "savings_365.db")
@@ -43,6 +44,18 @@ def init_db():
                 upi_id TEXT NOT NULL DEFAULT '',
                 payee_name TEXT NOT NULL DEFAULT 'Savings 365',
                 start_date TEXT NOT NULL DEFAULT '2027-01-01'
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS deposits (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                amount INTEGER NOT NULL CHECK (amount > 0),
+                utr TEXT NOT NULL,
+                upi_id TEXT NOT NULL DEFAULT '',
+                allocated_days TEXT NOT NULL DEFAULT '',
+                confirmed_at TEXT NOT NULL
             )
             """
         )
@@ -87,22 +100,69 @@ def get_settings():
         }
 
 
-def day_date(start_str, day):
-    return parse_start_date(start_str) + timedelta(days=day - 1)
-
-
-def build_upi_uri(upi_id, payee_name, day):
+def build_upi_uri(upi_id, payee_name, amount):
     upi_id = (upi_id or "").strip().lower()
     if not upi_id:
         return ""
     params = {
         "pa": upi_id,
         "pn": payee_name or "Savings 365",
-        "am": f"{day}.00",
+        "am": f"{int(amount)}.00",
         "cu": "INR",
-        "tn": f"365 Savings Day {day}",
+        "tn": f"365 Savings Deposit Rs.{int(amount)}",
     }
     return "upi://pay?" + urllib.parse.urlencode(params)
+
+
+def allocate_deposit_to_days(conn, amount, utr, upi_id, start_str, ts):
+    start = parse_start_date(start_str)
+    remaining = amount
+    allocated = []
+
+    if 1 <= remaining <= TARGET_DAYS:
+        existing = conn.execute("SELECT day FROM paid_days WHERE day = ?", (remaining,)).fetchone()
+        if not existing:
+            sched = (start + timedelta(days=remaining - 1)).isoformat()
+            conn.execute(
+                """
+                INSERT INTO paid_days (day, amount, utr, upi_id, scheduled_date, confirmed_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (remaining, remaining, utr, upi_id, sched, ts),
+            )
+            allocated.append(remaining)
+            remaining = 0
+
+    while remaining > 0:
+        cap = min(TARGET_DAYS, remaining)
+        row = conn.execute(
+            """
+            WITH RECURSIVE seq(x) AS (
+                SELECT ?
+                UNION ALL
+                SELECT x - 1 FROM seq WHERE x > 1
+            )
+            SELECT x FROM seq
+            WHERE x NOT IN (SELECT day FROM paid_days)
+            LIMIT 1
+            """,
+            (cap,),
+        ).fetchone()
+        if not row:
+            break
+        day_num = row["x"]
+        sched = (start + timedelta(days=day_num - 1)).isoformat()
+        conn.execute(
+            """
+            INSERT INTO paid_days (day, amount, utr, upi_id, scheduled_date, confirmed_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (day_num, day_num, utr, upi_id, sched, ts),
+        )
+        allocated.append(day_num)
+        remaining -= day_num
+
+    return allocated
 
 
 HTML = """<!doctype html>
@@ -110,73 +170,251 @@ HTML = """<!doctype html>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>365 Savings Challenge</title>
+  <title>365 Savings Atelier</title>
   <style>
-    :root { --bg:#070b14; --surface:#0f172a; --elev:#162036; --border:#23324d; --text:#f8fafc; --muted:#94a3b8; --cyan:#38bdf8; --gold:#fbbf24; --paid:#10b981; --pending:#4c0519; --pending-fg:#fda4af; }
-    body { margin:0; font-family:system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); padding:16px; }
-    .wrap { max-width:1100px; margin:0 auto; }
-    .kpis { display:grid; grid-template-columns:repeat(auto-fit,minmax(140px,1fr)); gap:10px; margin:12px 0; }
-    .card { background:var(--surface); border:1px solid var(--border); border-radius:10px; padding:12px; }
-    .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(68px,1fr)); gap:6px; margin-top:12px; }
-    .tile { border:0; border-radius:8px; padding:8px 4px; font-weight:700; cursor:pointer; background:var(--pending); color:var(--pending-fg); }
-    .tile.paid { background:var(--paid); color:#052e16; }
-    .tile.due { background:var(--gold); color:#1c1917; }
-    .tile.selected { outline:2px solid var(--cyan); }
-    input, button, a.btn { border-radius:8px; border:1px solid var(--border); padding:9px 12px; font-size:14px; }
-    input { background:var(--elev); color:var(--text); width:100%; box-sizing:border-box; }
-    button, a.btn { background:var(--cyan); color:#061018; font-weight:700; text-decoration:none; display:inline-block; cursor:pointer; }
-    .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-top:8px; }
+    :root {
+      --bg: #060913;
+      --panel: rgba(15, 23, 42, 0.88);
+      --elev: #131f38;
+      --border: rgba(148, 163, 184, 0.18);
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --cyan: #38bdf8;
+      --emerald: #10b981;
+      --emerald-ink: #042f22;
+      --gold: #fbbf24;
+      --gold-ink: #1c1917;
+      --rose-bg: #2a0d18;
+      --rose-fg: #fecdd3;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Inter", system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      color: var(--text);
+      background:
+        radial-gradient(900px 420px at 10% -10%, rgba(56, 189, 248, 0.16), transparent 60%),
+        radial-gradient(700px 380px at 95% 0%, rgba(16, 185, 129, 0.14), transparent 55%),
+        var(--bg);
+      padding: 20px 16px 48px;
+    }
+    .wrap { max-width: 1220px; margin: 0 auto; }
+    .topbar {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px;
+      margin-bottom: 16px;
+    }
+    .title h1 { margin: 0; font-size: clamp(22px, 3vw, 30px); letter-spacing: -0.02em; }
+    .title p { margin: 4px 0 0; color: var(--muted); font-size: 13px; }
+    .badge {
+      padding: 6px 12px; border-radius: 999px; font-size: 12px; font-weight: 700;
+      background: rgba(56, 189, 248, 0.14); color: var(--cyan); border: 1px solid rgba(56, 189, 248, 0.35);
+    }
+    .card {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 16px; padding: 16px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+    }
+    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 12px; margin-bottom: 14px; }
+    .kpi .label { font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); font-weight: 700; }
+    .kpi .val { font-size: 24px; font-weight: 800; margin-top: 6px; }
+    .kpi .val.ok { color: #34d399; }
+    .kpi .val.cyan { color: var(--cyan); }
+    .kpi .val.gold { color: var(--gold); }
+    .prog-wrap { margin-bottom: 14px; }
+    .prog-meta { display: flex; justify-content: space-between; font-size: 13px; color: var(--muted); margin-bottom: 6px; }
+    .prog-track { height: 10px; border-radius: 999px; background: var(--elev); overflow: hidden; }
+    .prog-fill { height: 100%; background: linear-gradient(90deg, var(--cyan), var(--emerald)); border-radius: 999px; }
+
+    .layout { display: grid; grid-template-columns: 380px 1fr; gap: 16px; align-items: start; }
+    @media (max-width: 960px) { .layout { grid-template-columns: 1fr; } }
+    .stack { display: flex; flex-direction: column; gap: 14px; }
+    h2, h3 { margin: 0 0 8px; font-size: 16px; }
+    .sub { color: var(--muted); font-size: 13px; margin: 0 0 12px; line-height: 1.45; }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .col { display: flex; flex-direction: column; gap: 8px; }
+    label.field { font-size: 12px; color: var(--muted); display: flex; flex-direction: column; gap: 5px; flex: 1; min-width: 120px; }
+
+    input, button, a.btn { border-radius: 10px; border: 1px solid var(--border); padding: 10px 12px; font-size: 14px; }
+    input { background: var(--elev); color: var(--text); width: 100%; }
+    input::placeholder { color: #94a3b8; }
+    button, a.btn {
+      background: var(--cyan); color: #05111b; font-weight: 700; text-decoration: none;
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px; cursor: pointer; border: 0;
+    }
+    .btn-emerald { background: var(--emerald); color: var(--emerald-ink); }
+    .btn-ghost { background: var(--elev); color: var(--text); border: 1px solid var(--border); }
+    .btn-danger { background: #3f1320; color: #fecdd3; border: 1px solid rgba(253, 164, 175, 0.25); }
+
+    .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+    .chip {
+      padding: 6px 10px; border-radius: 999px; font-size: 12px; font-weight: 700;
+      background: var(--elev); color: var(--text); text-decoration: none; border: 1px solid var(--border);
+    }
+    .chip.active { background: var(--cyan); color: #05111b; border-color: transparent; }
+    .legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 12px; color: var(--muted); margin-bottom: 10px; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; margin-right: 5px; vertical-align: middle; }
+
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(66px, 1fr)); gap: 7px; }
+    .tile {
+      border-radius: 10px; padding: 8px 4px; font-weight: 700; font-size: 13px;
+      background: var(--rose-bg); color: var(--rose-fg); text-decoration: none; text-align: center;
+      border: 1px solid rgba(253, 164, 175, 0.14);
+    }
+    .tile small { display: block; font-size: 10px; font-weight: 600; opacity: 0.85; margin-top: 2px; }
+    .tile.paid { background: rgba(16, 185, 129, 0.2); color: #6ee7b7; border-color: rgba(16, 185, 129, 0.45); }
+    .tile.due { background: var(--gold); color: var(--gold-ink); border-color: transparent; }
+    .tile.selected { outline: 2px solid var(--cyan); outline-offset: 1px; }
+
+    .ledger { display: flex; flex-direction: column; gap: 8px; max-height: 260px; overflow: auto; }
+    .tx { padding: 10px 12px; border-radius: 10px; background: var(--elev); border: 1px solid var(--border); font-size: 13px; }
+    .tx strong { color: #34d399; font-size: 14px; }
+    .tx small { color: var(--muted); display: block; }
   </style>
 </head>
 <body>
 <div class="wrap">
-  <h2>365-Day Savings Challenge</h2>
+  <div class="topbar">
+    <div class="title">
+      <h1>365 Savings Atelier</h1>
+      <p>Flexible lump-sum deposits (Rs.1 – Rs.{{ "{:,}".format(max_deposit) }}) · Auto-completes matching tiles</p>
+    </div>
+    <div class="badge">{{ "PIN LOCKED" if pin_enabled else "OPEN MODE" }} · Goal Rs.{{ "{:,}".format(target_total) }}</div>
+  </div>
+
   <div class="kpis">
-    <div class="card"><small style="color:var(--muted)">PAID</small><div>Rs.{{ "{:,}".format(saved) }}</div></div>
-    <div class="card"><small style="color:var(--muted)">PENDING</small><div>Rs.{{ "{:,}".format(pending) }}</div></div>
-    <div class="card"><small style="color:var(--muted)">DAYS</small><div>{{ paid_map|length }} / 365</div></div>
-    <div class="card"><small style="color:var(--muted)">PROGRESS</small><div>{{ "%.1f"|format(pct) }}%</div></div>
+    <div class="card kpi"><div class="label">Total Deposited</div><div class="val ok">Rs.{{ "{:,}".format(total_deposited) }}</div></div>
+    <div class="card kpi"><div class="label">Remaining Goal</div><div class="val gold">Rs.{{ "{:,}".format(remaining_goal) }}</div></div>
+    <div class="card kpi"><div class="label">Completed Tiles</div><div class="val cyan">{{ paid_days|length }} / 365</div></div>
+    <div class="card kpi"><div class="label">Deposits Logged</div><div class="val">{{ deposit_count }}</div></div>
   </div>
 
-  <div class="card">
-    <form method="post" action="{{ url_for('save_settings') }}" class="row">
-      <input name="upi_id" placeholder="UPI ID (e.g. name@okicici)" value="{{ settings.upi_id }}" style="max-width:240px" />
-      <input name="start_date" value="{{ settings.start_date }}" style="max-width:150px" />
-      {% if pin_enabled %}<input type="password" name="pin" placeholder="PIN" style="max-width:120px" required />{% endif %}
-      <button type="submit">Save Settings</button>
-      <a class="btn" href="{{ url_for('export_csv') }}">Export CSV</a>
-    </form>
+  <div class="card prog-wrap">
+    <div class="prog-meta"><span>Overall Challenge Progress</span><strong>{{ "%.1f"|format(pct) }}%</strong></div>
+    <div class="prog-track"><div class="prog-fill" style="width: {{ "%.2f"|format(pct) }}%"></div></div>
   </div>
 
-  <div class="card" style="margin-top:12px">
-    <h3>Day {{ selected_day }} · Rs.{{ "{:,}".format(selected_day) }} · {{ selected_date }}</h3>
-    {% if upi_uri %}
-      <div class="row"><a class="btn" href="{{ upi_uri }}">Open UPI App (Rs.{{ selected_day }})</a></div>
-    {% endif %}
-    <form method="post" action="{{ url_for('confirm_day', day=selected_day) }}" class="row">
-      <input name="utr" placeholder="Enter UTR / Bank Ref (min 4 chars)" value="{{ selected_paid.utr if selected_paid else '' }}" style="max-width:260px" required />
-      {% if pin_enabled %}<input type="password" name="pin" placeholder="PIN" style="max-width:120px" required />{% endif %}
-      <button type="submit">Confirm Paid</button>
-    </form>
-    {% if selected_paid %}
-      <form method="post" action="{{ url_for('unmark_day', day=selected_day) }}" class="row">
-        {% if pin_enabled %}<input type="password" name="pin" placeholder="PIN" style="max-width:120px" required />{% endif %}
-        <button type="submit" style="background:#334155;color:#f8fafc">Revert to Pending</button>
-      </form>
-    {% endif %}
-  </div>
+  <div class="layout">
+    <div class="stack">
+      <div class="card">
+        <h2>Record Deposit</h2>
+        <p class="sub">Enter any amount (e.g. 50, 365, 2000, 3000) and UTR. Tiles auto-fill so your progress matches what you paid.</p>
+        <form method="post" action="{{ url_for('add_deposit') }}" class="col">
+          <div class="row">
+            <label class="field">Amount (Rs.)
+              <input type="number" name="amount" min="1" max="{{ max_deposit }}" value="{{ suggested_amount }}" required />
+            </label>
+            <label class="field">UTR / Ref
+              <input name="utr" placeholder="Min 4 chars" required />
+            </label>
+          </div>
+          {% if pin_enabled %}
+            <label class="field">App PIN
+              <input type="password" name="pin" placeholder="Enter PIN" required />
+            </label>
+          {% endif %}
+          <div class="row">
+            <button type="submit" class="btn-emerald" style="flex:1">Record &amp; Auto-Mark</button>
+            {% if upi_uri %}<a class="btn" href="{{ upi_uri }}">Pay Rs.{{ suggested_amount }}</a>{% endif %}
+          </div>
+        </form>
+        {% if settings.upi_id %}
+          <div class="row" style="margin-top:10px">
+            <button type="button" class="btn-ghost" onclick="copyText('{{ settings.upi_id }}')" style="flex:1">Copy {{ settings.upi_id }}</button>
+          </div>
+        {% endif %}
+      </div>
 
-  <div class="grid">
-    {% for d in range(1, 366) %}
-      {% set is_paid = d in paid_map %}
-      {% set is_due = (dates[d] == today_iso) and not is_paid %}
-      <a class="tile {% if is_paid %}paid{% elif is_due %}due{% endif %} {% if d == selected_day %}selected{% endif %}"
-         href="{{ url_for('index', day=d) }}" style="text-decoration:none;text-align:center">
-        {{ d }}<br><small>Rs.{{ d }}</small>
-      </a>
-    {% endfor %}
+      <div class="card">
+        <h3>Selected Tile · Day {{ selected_day }}</h3>
+        <p class="sub">Scheduled: {{ dates[selected_day] }} · Slot value: Rs.{{ selected_day }}</p>
+        {% if selected_paid %}
+          <p class="sub" style="color:#6ee7b7">Completed · UTR {{ selected_paid.utr }} · {{ selected_paid.confirmed_at }}</p>
+          <form method="post" action="{{ url_for('unmark_day', day=selected_day) }}" class="col">
+            {% if pin_enabled %}<input type="password" name="pin" placeholder="App PIN" required />{% endif %}
+            <button type="submit" class="btn-danger">Unmark Day {{ selected_day }}</button>
+          </form>
+        {% else %}
+          <p class="sub">Pending — deposit any amount above to automatically cover this tile or larger ones.</p>
+        {% endif %}
+      </div>
+
+      <div class="card">
+        <h3>Settings &amp; Export</h3>
+        <form method="post" action="{{ url_for('save_settings') }}" class="col">
+          <label class="field">UPI Handle
+            <input name="upi_id" placeholder="name@okicici" value="{{ settings.upi_id }}" />
+          </label>
+          <label class="field">Start Date
+            <input name="start_date" value="{{ settings.start_date }}" />
+          </label>
+          {% if pin_enabled %}
+            <label class="field">App PIN
+              <input type="password" name="pin" placeholder="Enter PIN" required />
+            </label>
+          {% endif %}
+          <div class="row">
+            <button type="submit" class="btn-ghost" style="flex:1">Save Settings</button>
+            <a class="btn btn-ghost" href="{{ url_for('export_csv') }}">Export CSV</a>
+          </div>
+        </form>
+      </div>
+
+      <div class="card">
+        <h3>Recent Deposits</h3>
+        {% if recent_deposits %}
+          <div class="ledger">
+            {% for dep in recent_deposits %}
+              <div class="tx">
+                <strong>Rs.{{ "{:,}".format(dep.amount) }}</strong>
+                <small>UTR: {{ dep.utr }} · {{ dep.confirmed_at }}</small>
+                {% if dep.allocated_days %}<small>Tiles: {{ dep.allocated_days }}</small>{% endif %}
+              </div>
+            {% endfor %}
+          </div>
+        {% else %}
+          <p class="sub">No deposits recorded yet.</p>
+        {% endif %}
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="topbar" style="margin-bottom:8px">
+        <h2 style="margin:0">365-Day Grid</h2>
+        <div class="chips">
+          {% for mode, label in [('all','All'), ('pending','Pending'), ('paid','Paid'), ('due','Due Today')] %}
+            <a class="chip {% if filter_mode == mode %}active{% endif %}"
+               href="{{ url_for('index', day=selected_day, amt=suggested_amount, filter=mode) }}">{{ label }}</a>
+          {% endfor %}
+        </div>
+      </div>
+
+      <div class="legend">
+        <span><i class="dot" style="background:#10b981"></i>Paid</span>
+        <span><i class="dot" style="background:#fbbf24"></i>Due Today</span>
+        <span><i class="dot" style="background:#fda4af"></i>Pending</span>
+        <span><i class="dot" style="background:#38bdf8"></i>Selected</span>
+      </div>
+
+      <div class="grid">
+        {% for d in range(1, 366) %}
+          {% set is_paid = d in paid_days %}
+          {% set is_due = (dates[d] == today_iso) and not is_paid %}
+          {% set show = (filter_mode == 'all') or (filter_mode == 'paid' and is_paid) or (filter_mode == 'pending' and not is_paid) or (filter_mode == 'due' and is_due) %}
+          {% if show %}
+            <a class="tile {% if is_paid %}paid{% elif is_due %}due{% endif %} {% if d == selected_day %}selected{% endif %}"
+               href="{{ url_for('index', day=d, amt=d, filter=filter_mode) }}">
+              {{ d }}<small>Rs.{{ d }}</small>
+            </a>
+          {% endif %}
+        {% endfor %}
+      </div>
+    </div>
   </div>
 </div>
+<script>
+function copyText(val) {
+  if (navigator.clipboard) navigator.clipboard.writeText(val);
+}
+</script>
 </body>
 </html>
 """
@@ -189,33 +427,52 @@ def index():
     today = date.today()
     default_day = max(1, min(TARGET_DAYS, (today - start).days + 1))
 
-    raw_day = request.args.get("day", str(default_day))
     try:
-        selected_day = max(1, min(TARGET_DAYS, int(raw_day)))
+        selected_day = max(1, min(TARGET_DAYS, int(request.args.get("day", default_day))))
     except ValueError:
         selected_day = default_day
 
+    try:
+        suggested_amount = max(1, min(MAX_DEPOSIT, int(request.args.get("amt", selected_day))))
+    except ValueError:
+        suggested_amount = selected_day
+
+    filter_mode = request.args.get("filter", "all")
+    if filter_mode not in {"all", "paid", "pending", "due"}:
+        filter_mode = "all"
+
     with get_db() as conn:
-        rows = conn.execute("SELECT * FROM paid_days").fetchall()
-    paid_map = {r["day"]: dict(r) for r in rows}
-    saved = sum(paid_map.keys())
-    pending = TARGET_TOTAL - saved
-    pct = (saved / TARGET_TOTAL) * 100
+        paid_rows = conn.execute("SELECT * FROM paid_days").fetchall()
+        dep_stats = conn.execute(
+            "SELECT COALESCE(SUM(amount), 0) AS total, COUNT(*) AS cnt FROM deposits"
+        ).fetchone()
+        recent_rows = conn.execute("SELECT * FROM deposits ORDER BY id DESC LIMIT 12").fetchall()
+
+    paid_days = {r["day"]: dict(r) for r in paid_rows}
+    total_deposited = int(dep_stats["total"]) if dep_stats else 0
+    deposit_count = int(dep_stats["cnt"]) if dep_stats else 0
+    remaining_goal = max(0, TARGET_TOTAL - total_deposited)
+    pct = min(100.0, (total_deposited / TARGET_TOTAL) * 100)
     dates = {d: (start + timedelta(days=d - 1)).isoformat() for d in range(1, TARGET_DAYS + 1)}
 
     return render_template_string(
         HTML,
         settings=settings,
-        paid_map=paid_map,
-        saved=saved,
-        pending=pending,
+        paid_days=paid_days,
+        total_deposited=total_deposited,
+        deposit_count=deposit_count,
+        remaining_goal=remaining_goal,
         pct=pct,
         dates=dates,
         today_iso=today.isoformat(),
         selected_day=selected_day,
-        selected_date=dates[selected_day],
-        selected_paid=paid_map.get(selected_day),
-        upi_uri=build_upi_uri(settings["upi_id"], settings["payee_name"], selected_day),
+        selected_paid=paid_days.get(selected_day),
+        suggested_amount=suggested_amount,
+        filter_mode=filter_mode,
+        target_total=TARGET_TOTAL,
+        max_deposit=MAX_DEPOSIT,
+        upi_uri=build_upi_uri(settings["upi_id"], settings["payee_name"], suggested_amount),
+        recent_deposits=[dict(r) for r in recent_rows],
         pin_enabled=bool(APP_PIN),
     )
 
@@ -236,27 +493,36 @@ def save_settings():
     return redirect(url_for("index"))
 
 
-@app.post("/day/<int:day>/confirm")
+@app.post("/deposits/add")
 @require_pin
-def confirm_day(day):
-    if not (1 <= day <= TARGET_DAYS):
-        return "Invalid day", 400
+def add_deposit():
+    try:
+        amount = int(request.form.get("amount", "0"))
+    except ValueError:
+        return "Invalid amount", 400
+    if not (1 <= amount <= MAX_DEPOSIT):
+        return f"Amount must be between Rs.1 and Rs.{MAX_DEPOSIT:,}", 400
+
     utr = request.form.get("utr", "").strip()
     if len(utr) < 4:
         return "UTR must be at least 4 characters", 400
+
     settings = get_settings()
-    sched = day_date(settings["start_date"], day).isoformat()
     ts = datetime.now().strftime("%d %b %Y, %I:%M %p")
+
     with get_db() as conn:
+        allocated = allocate_deposit_to_days(
+            conn, amount, utr, settings["upi_id"], settings["start_date"], ts
+        )
         conn.execute(
             """
-            INSERT INTO paid_days (day, amount, utr, upi_id, scheduled_date, confirmed_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(day) DO UPDATE SET utr=excluded.utr, upi_id=excluded.upi_id, confirmed_at=excluded.confirmed_at
+            INSERT INTO deposits (amount, utr, upi_id, allocated_days, confirmed_at)
+            VALUES (?, ?, ?, ?, ?)
             """,
-            (day, day, utr, settings["upi_id"], sched, ts),
+            (amount, utr, settings["upi_id"], ",".join(map(str, allocated)), ts),
         )
-    return redirect(url_for("index", day=day))
+
+    return redirect(url_for("index", amt=amount))
 
 
 @app.post("/day/<int:day>/unmark")
@@ -269,22 +535,18 @@ def unmark_day(day):
 
 @app.get("/export.csv")
 def export_csv():
-    settings = get_settings()
     with get_db() as conn:
-        rows = {r["day"]: dict(r) for r in conn.execute("SELECT * FROM paid_days").fetchall()}
+        rows = conn.execute("SELECT * FROM deposits ORDER BY id ASC").fetchall()
     buf = io.StringIO()
     writer = csv.writer(buf)
-    writer.writerow(["Day", "Amount", "ScheduledDate", "Status", "UPI_ID", "UTR", "ConfirmedAt"])
-    for d in range(1, TARGET_DAYS + 1):
-        entry = rows.get(d)
-        writer.writerow([
-            d, d, day_date(settings["start_date"], d).isoformat(),
-            "PAID" if entry else "PENDING",
-            entry["upi_id"] if entry else "",
-            entry["utr"] if entry else "",
-            entry["confirmed_at"] if entry else "",
-        ])
-    return Response(buf.getvalue(), mimetype="text/csv", headers={"Content-Disposition": "attachment; filename=savings_365_2027.csv"})
+    writer.writerow(["DepositID", "Amount", "UPI_ID", "UTR", "AllocatedDays", "ConfirmedAt"])
+    for r in rows:
+        writer.writerow([r["id"], r["amount"], r["upi_id"], r["utr"], r["allocated_days"], r["confirmed_at"]])
+    return Response(
+        buf.getvalue(),
+        mimetype="text/csv",
+        headers={"Content-Disposition": "attachment; filename=savings_365_deposits.csv"},
+    )
 
 
 @app.get("/health")
