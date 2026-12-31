@@ -14,9 +14,12 @@ TARGET_DAYS = 365
 TARGET_TOTAL = TARGET_DAYS * (TARGET_DAYS + 1) // 2  # 66,795
 MAX_DEPOSIT = TARGET_TOTAL  # Raise if you want over-funding beyond 66,795
 DEFAULT_START_DATE = "2027-01-01"
+DEFAULT_UPI_ID = "7017607578@ybl"
+QR_IMAGE_REL_PATH = "qr_pnb_4077.png"  # Place your uploaded QR at static/qr_pnb_4077.png
 UPI_REGEX = re.compile(r"^[a-zA-Z0-9._-]{2,64}@[a-zA-Z0-9.-]{2,32}$")
 DB_PATH = os.environ.get("SAVINGS_DB_PATH", "savings_365.db")
 APP_PIN = os.environ.get("APP_PIN", "").strip()
+INITIAL_SEED_UTR = "SEED-DAY1-RS1"
 
 
 def get_db():
@@ -72,9 +75,38 @@ def init_db():
             """
         )
         conn.execute(
-            "INSERT OR IGNORE INTO settings (id, upi_id, payee_name, start_date) VALUES (1, '', 'Savings 365', ?)",
-            (DEFAULT_START_DATE,),
+            "INSERT OR IGNORE INTO settings (id, upi_id, payee_name, start_date) VALUES (1, ?, 'Savings 365', ?)",
+            (DEFAULT_UPI_ID, DEFAULT_START_DATE),
         )
+        seed_initial_deposit(conn)
+
+
+def seed_initial_deposit(conn):
+    """Idempotently records the already-paid Rs.1 deposit (Day 1) on a fresh DB."""
+    existing_dep = conn.execute(
+        "SELECT id FROM deposits WHERE utr = ?", (INITIAL_SEED_UTR,)
+    ).fetchone()
+    if existing_dep:
+        return
+    settings_row = conn.execute("SELECT upi_id, start_date FROM settings WHERE id = 1").fetchone()
+    upi_id = settings_row["upi_id"] if settings_row else DEFAULT_UPI_ID
+    start = parse_start_date(settings_row["start_date"] if settings_row else DEFAULT_START_DATE)
+    ts = datetime.now().strftime("%d %b %Y, %I:%M %p")
+    conn.execute(
+        """
+        INSERT INTO paid_days (day, amount, utr, upi_id, scheduled_date, confirmed_at)
+        VALUES (1, 1, ?, ?, ?, ?)
+        ON CONFLICT(day) DO NOTHING
+        """,
+        (INITIAL_SEED_UTR, upi_id, start.isoformat(), ts),
+    )
+    conn.execute(
+        """
+        INSERT INTO deposits (amount, utr, upi_id, allocated_days, confirmed_at)
+        VALUES (1, ?, ?, '1', ?)
+        """,
+        (INITIAL_SEED_UTR, upi_id, ts),
+    )
 
 
 def require_pin(fn):
@@ -94,7 +126,7 @@ def get_settings():
     with get_db() as conn:
         row = conn.execute("SELECT * FROM settings WHERE id = 1").fetchone()
         return dict(row) if row else {
-            "upi_id": "",
+            "upi_id": DEFAULT_UPI_ID,
             "payee_name": "Savings 365",
             "start_date": DEFAULT_START_DATE,
         }
@@ -171,6 +203,9 @@ HTML = """<!doctype html>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>365 Savings Atelier</title>
+  {% if not has_static_qr %}
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js" defer></script>
+  {% endif %}
   <style>
     :root {
       --bg: #060913;
@@ -244,6 +279,19 @@ HTML = """<!doctype html>
     .btn-ghost { background: var(--elev); color: var(--text); border: 1px solid var(--border); }
     .btn-danger { background: #3f1320; color: #fecdd3; border: 1px solid rgba(253, 164, 175, 0.25); }
 
+    .qr-box {
+      margin-top: 12px; padding: 14px; border-radius: 14px;
+      background: var(--elev); border: 1px solid var(--border);
+      display: flex; flex-direction: column; align-items: center; gap: 8px; text-align: center;
+    }
+    .qr-frame {
+      background: #ffffff; padding: 10px; border-radius: 12px;
+      display: inline-flex; align-items: center; justify-content: center;
+      min-width: 184px; min-height: 184px;
+    }
+    .qr-frame img { width: 190px; max-width: 100%; height: auto; border-radius: 8px; display: block; }
+    .toast { min-height: 18px; font-size: 12px; color: #34d399; font-weight: 600; }
+
     .chips { display: flex; flex-wrap: wrap; gap: 6px; }
     .chip {
       padding: 6px 10px; border-radius: 999px; font-size: 12px; font-weight: 700;
@@ -296,11 +344,11 @@ HTML = """<!doctype html>
     <div class="stack">
       <div class="card">
         <h2>Record Deposit</h2>
-        <p class="sub">Enter any amount (e.g. 50, 365, 2000, 3000) and UTR. Tiles auto-fill so your progress matches what you paid.</p>
+        <p class="sub">Scan your PNB 4077 QR below, pay the amount, then paste the UTR to auto-mark tiles.</p>
         <form method="post" action="{{ url_for('add_deposit') }}" class="col">
           <div class="row">
             <label class="field">Amount (Rs.)
-              <input type="number" name="amount" min="1" max="{{ max_deposit }}" value="{{ suggested_amount }}" required />
+              <input id="amtInput" type="number" name="amount" min="1" max="{{ max_deposit }}" value="{{ suggested_amount }}" required />
             </label>
             <label class="field">UTR / Ref
               <input name="utr" placeholder="Min 4 chars" required />
@@ -311,16 +359,29 @@ HTML = """<!doctype html>
               <input type="password" name="pin" placeholder="Enter PIN" required />
             </label>
           {% endif %}
-          <div class="row">
-            <button type="submit" class="btn-emerald" style="flex:1">Record &amp; Auto-Mark</button>
-            {% if upi_uri %}<a class="btn" href="{{ upi_uri }}">Pay Rs.{{ suggested_amount }}</a>{% endif %}
-          </div>
+          <button type="submit" class="btn-emerald">Record &amp; Auto-Mark</button>
         </form>
-        {% if settings.upi_id %}
-          <div class="row" style="margin-top:10px">
-            <button type="button" class="btn-ghost" onclick="copyText('{{ settings.upi_id }}')" style="flex:1">Copy {{ settings.upi_id }}</button>
-          </div>
-        {% endif %}
+
+        <div class="qr-box">
+          {% if has_static_qr %}
+            <div class="qr-frame">
+              <img src="{{ url_for('static', filename=qr_rel_path) }}" alt="PNB 4077 PhonePe QR" />
+            </div>
+            <div style="font-size:13px;font-weight:700">Scan to Pay PNB · 4077 (Rs.<span id="qrAmt">{{ suggested_amount }}</span>)</div>
+            <small class="sub" style="margin:0">Enter amount manually in PhonePe/GPay · On mobile, save/screenshot &amp; scan from gallery</small>
+          {% else %}
+            <div class="qr-frame"><div id="qrCanvas"></div></div>
+            <div style="font-size:13px;font-weight:700">Scan to Pay Rs.<span id="qrAmt">{{ suggested_amount }}</span></div>
+            <small class="sub" style="margin:0">Upload QR to <code>static/{{ qr_rel_path }}</code> for your PNB 4077 QR</small>
+          {% endif %}
+          {% if settings.upi_id %}
+            <div class="row" style="width:100%">
+              <button type="button" class="btn-ghost" style="flex:1" onclick="copyText('{{ settings.upi_id }}', 'UPI ID copied')">Copy {{ settings.upi_id }}</button>
+              <button type="button" class="btn-ghost" style="flex:1" onclick="copyAmount()">Copy Amount</button>
+            </div>
+          {% endif %}
+          <div id="toast" class="toast"></div>
+        </div>
       </div>
 
       <div class="card">
@@ -341,7 +402,7 @@ HTML = """<!doctype html>
         <h3>Settings &amp; Export</h3>
         <form method="post" action="{{ url_for('save_settings') }}" class="col">
           <label class="field">UPI Handle
-            <input name="upi_id" placeholder="name@okicici" value="{{ settings.upi_id }}" />
+            <input name="upi_id" placeholder="7017607578@ybl" value="{{ settings.upi_id }}" />
           </label>
           <label class="field">Start Date
             <input name="start_date" value="{{ settings.start_date }}" />
@@ -410,10 +471,77 @@ HTML = """<!doctype html>
     </div>
   </div>
 </div>
+
 <script>
-function copyText(val) {
-  if (navigator.clipboard) navigator.clipboard.writeText(val);
+const HAS_STATIC_QR = {{ has_static_qr|tojson }};
+const UPI_ID = {{ settings.upi_id|tojson }};
+const PAYEE = {{ settings.payee_name|tojson }};
+
+function buildPayload(amt) {
+  const cleanAmt = Math.max(1, parseInt(amt || 1, 10));
+  const params = new URLSearchParams({
+    pa: UPI_ID,
+    pn: PAYEE || "Savings 365",
+    am: `${cleanAmt}.00`,
+    cu: "INR",
+    tn: `365 Savings Deposit Rs.${cleanAmt}`
+  });
+  return `upi://pay?${params.toString()}`;
 }
+
+function updateAmountLabel() {
+  const amtInput = document.getElementById("amtInput");
+  const label = document.getElementById("qrAmt");
+  if (!amtInput) return;
+  const amt = Math.max(1, parseInt(amtInput.value || 1, 10));
+  if (label) label.textContent = amt.toLocaleString("en-IN");
+  return amt;
+}
+
+function renderQR() {
+  const amt = updateAmountLabel();
+  if (HAS_STATIC_QR) return;
+  const el = document.getElementById("qrCanvas");
+  if (!el || !UPI_ID || typeof QRCode === "undefined") return;
+  el.innerHTML = "";
+  new QRCode(el, {
+    text: buildPayload(amt),
+    width: 164,
+    height: 164,
+    correctLevel: QRCode.CorrectLevel.M
+  });
+}
+
+function showToast(msg) {
+  const t = document.getElementById("toast");
+  if (!t) return;
+  t.textContent = msg;
+  setTimeout(() => { if (t.textContent === msg) t.textContent = ""; }, 2000);
+}
+
+function copyText(val, msg) {
+  if (navigator.clipboard) navigator.clipboard.writeText(val);
+  showToast(msg || "Copied");
+}
+
+function copyAmount() {
+  const amt = document.getElementById("amtInput")?.value || "";
+  copyText(amt, `Amount Rs.${amt} copied`);
+}
+
+window.addEventListener("DOMContentLoaded", () => {
+  const amtInput = document.getElementById("amtInput");
+  if (amtInput) amtInput.addEventListener("input", renderQR);
+  updateAmountLabel();
+  if (HAS_STATIC_QR) return;
+  const waitQR = setInterval(() => {
+    if (typeof QRCode !== "undefined") {
+      clearInterval(waitQR);
+      renderQR();
+    }
+  }, 80);
+  setTimeout(() => clearInterval(waitQR), 4000);
+});
 </script>
 </body>
 </html>
@@ -454,6 +582,8 @@ def index():
     remaining_goal = max(0, TARGET_TOTAL - total_deposited)
     pct = min(100.0, (total_deposited / TARGET_TOTAL) * 100)
     dates = {d: (start + timedelta(days=d - 1)).isoformat() for d in range(1, TARGET_DAYS + 1)}
+    static_qr_full = os.path.join(app.static_folder or "static", QR_IMAGE_REL_PATH)
+    has_static_qr = os.path.isfile(static_qr_full)
 
     return render_template_string(
         HTML,
@@ -474,6 +604,8 @@ def index():
         upi_uri=build_upi_uri(settings["upi_id"], settings["payee_name"], suggested_amount),
         recent_deposits=[dict(r) for r in recent_rows],
         pin_enabled=bool(APP_PIN),
+        has_static_qr=has_static_qr,
+        qr_rel_path=QR_IMAGE_REL_PATH,
     )
 
 
