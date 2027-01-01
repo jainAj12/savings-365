@@ -6,7 +6,8 @@ import os
 import re
 import sqlite3
 import urllib.parse
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from flask import Flask, Response, jsonify, redirect, render_template_string, request, url_for
 
 app = Flask(__name__)
@@ -17,9 +18,15 @@ DEFAULT_START_DATE = "2027-01-01"
 DEFAULT_UPI_ID = "7017607578@ybl"
 QR_IMAGE_REL_PATH = "qr_pnb_4077.png"  # Place your uploaded QR at static/qr_pnb_4077.png
 UPI_REGEX = re.compile(r"^[a-zA-Z0-9._-]{2,64}@[a-zA-Z0-9.-]{2,32}$")
+UTR_REGEX = re.compile(r"^\d{12}$")
 DB_PATH = os.environ.get("SAVINGS_DB_PATH", "savings_365.db")
 APP_PIN = os.environ.get("APP_PIN", "").strip()
 INITIAL_SEED_UTR = "SEED-DAY1-RS1"
+IST = ZoneInfo("Asia/Kolkata")
+
+
+def now_ist_str():
+    return datetime.now(timezone.utc).astimezone(IST).strftime("%d %b %Y, %I:%M %p IST")
 
 
 def get_db():
@@ -91,7 +98,7 @@ def seed_initial_deposit(conn):
     settings_row = conn.execute("SELECT upi_id, start_date FROM settings WHERE id = 1").fetchone()
     upi_id = settings_row["upi_id"] if settings_row else DEFAULT_UPI_ID
     start = parse_start_date(settings_row["start_date"] if settings_row else DEFAULT_START_DATE)
-    ts = datetime.now().strftime("%d %b %Y, %I:%M %p")
+    ts = now_ist_str()
     conn.execute(
         """
         INSERT INTO paid_days (day, amount, utr, upi_id, scheduled_date, confirmed_at)
@@ -344,14 +351,14 @@ HTML = """<!doctype html>
     <div class="stack">
       <div class="card">
         <h2>Record Deposit</h2>
-        <p class="sub">Scan your PNB 4077 QR below, pay the amount, then paste the UTR to auto-mark tiles.</p>
+        <p class="sub">Scan your PNB 4077 QR below, pay the amount, then paste the 12-digit UTR to auto-mark tiles.</p>
         <form method="post" action="{{ url_for('add_deposit') }}" class="col">
           <div class="row">
             <label class="field">Amount (Rs.)
               <input id="amtInput" type="number" name="amount" min="1" max="{{ max_deposit }}" value="{{ suggested_amount }}" required />
             </label>
             <label class="field">UTR / Ref
-              <input name="utr" placeholder="Min 4 chars" required />
+              <input name="utr" pattern="\d{12}" maxlength="12" placeholder="12-digit UTR" required />
             </label>
           </div>
           {% if pin_enabled %}
@@ -636,13 +643,17 @@ def add_deposit():
         return f"Amount must be between Rs.1 and Rs.{MAX_DEPOSIT:,}", 400
 
     utr = request.form.get("utr", "").strip()
-    if len(utr) < 4:
-        return "UTR must be at least 4 characters", 400
+    if not UTR_REGEX.match(utr):
+        return "Enter a valid 12-digit numeric UPI UTR", 400
 
     settings = get_settings()
-    ts = datetime.now().strftime("%d %b %Y, %I:%M %p")
+    ts = now_ist_str()
 
     with get_db() as conn:
+        dup = conn.execute("SELECT id FROM deposits WHERE utr = ?", (utr,)).fetchone()
+        if dup:
+            return "This UTR has already been recorded", 409
+
         allocated = allocate_deposit_to_days(
             conn, amount, utr, settings["upi_id"], settings["start_date"], ts
         )
